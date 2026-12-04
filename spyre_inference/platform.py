@@ -506,6 +506,14 @@ class TorchSpyrePlatform(CpuPlatform):
                 while size < num_seqs:
                     sizes.add(size)
                     size *= 2
+                # A speculative verify step packs each decode batch's drafts beside it.
+                from spyre_inference.v1.spec_decode.config import verifies_on_batched_decode
+
+                spec = vllm_config.speculative_config
+                if spec is not None and verifies_on_batched_decode(spec):
+                    per_seq = 1 + spec.num_speculative_tokens
+                    decode_sizes = [n for n in sizes if n <= num_seqs]
+                    sizes |= {min(n * per_seq, max_capture_size) for n in decode_sizes}
                 compile_sizes = sorted(sizes)
                 vllm_config.compilation_config.compile_sizes = compile_sizes
 
@@ -522,6 +530,12 @@ class TorchSpyrePlatform(CpuPlatform):
         # Set here so no usage (test fixtures included) has to pass a dtype. Unconditional: it
         # replaces whatever the user asked for, bfloat16 included.
         vllm_config.model_config.dtype = torch.float16
+        # The drafter's config was built beside the target's, with the checkpoint dtype.
+        from spyre_inference.v1.spec_decode.config import verifies_on_batched_decode
+
+        spec = vllm_config.speculative_config
+        if spec is not None and verifies_on_batched_decode(spec):
+            spec.draft_model_config.dtype = torch.float16
 
         # The direct-to-device loader is the default; --load-format safetensors opts out.
         load_config = getattr(vllm_config, "load_config", None)
@@ -843,11 +857,17 @@ class TorchSpyrePlatform(CpuPlatform):
     def _reject_unsupported_v2_features(cls, vllm_config: VllmConfig) -> None:
         """MRV2 features the Spyre V2 runner does not implement, refused at startup rather
         than at their first, silently wrong, use."""
+        from spyre_inference.v1.spec_decode.config import uses_eagle
+
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress": (
+            # EAGLE is admitted whole here; validate_eagle3_config narrows it to the
+            # EAGLE-3 heads the runner serves, with a reason.
+            "speculative decoding other than DFlash/XPress, Gemma-4 MTP and EAGLE-3": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
+                and not vllm_config.speculative_config.use_gemma4_mtp()
+                and not uses_eagle(vllm_config.speculative_config)
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),
@@ -1075,6 +1095,26 @@ class TorchSpyrePlatform(CpuPlatform):
                 "intermediate_size padding or speculative decoding. "
                 "Use --load-format auto or --load-format safetensors instead."
             )
+
+        from spyre_inference.v1.spec_decode.config import verifies_on_batched_decode
+
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.use_gemma4_mtp():
+            from spyre_inference.models.gemma4 import repair_head_dim_access
+
+            draft_hf_config = spec.draft_model_config.hf_config
+            draft_text_config = getattr(draft_hf_config, "text_config", draft_hf_config)
+            repair_head_dim_access(draft_text_config)
+        # Validated synchronously only; Spyre's blocking forward leaves async scheduling
+        # nothing to overlap.
+        if (
+            spec is not None
+            and verifies_on_batched_decode(spec)
+            and vllm_config.scheduler_config.async_scheduling
+        ):
+            drafter = "Gemma-4 MTP" if spec.use_gemma4_mtp() else "EAGLE-3"
+            logger.info("Disabling async scheduling for %s speculative decoding.", drafter)
+            vllm_config.scheduler_config.async_scheduling = False
 
         # torch-spyre's all_reduce is float16-only on both paths: eager SpyreCCLBackend
         # rejects bfloat16 outright, and the compiled `spyre.allreduce_plan` lowering has

@@ -122,8 +122,14 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress",
-            lambda c: setattr(c, "speculative_config", SimpleNamespace(use_dflash=lambda: False)),
+            "speculative decoding other than DFlash/XPress, Gemma-4 MTP and EAGLE-3",
+            lambda c: setattr(
+                c,
+                "speculative_config",
+                SimpleNamespace(
+                    method="ngram", use_dflash=lambda: False, use_gemma4_mtp=lambda: False
+                ),
+            ),
             id="spec-decode-non-dflash",
         ),
         pytest.param(
@@ -172,6 +178,28 @@ def test_a_plain_v2_config_passes_the_feature_check(
     monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
 ) -> None:
     _set_runner(monkeypatch, "v2")
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_gemma4_mtp_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        use_dflash=lambda: False, use_gemma4_mtp=lambda: True
+    )
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+@pytest.mark.parametrize("method", ["eagle3", "eagle"])
+def test_eagle_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig, method: str
+) -> None:
+    """EAGLE-1 passes too: validate_eagle3_config refuses it later, with a reason."""
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method=method, use_dflash=lambda: False, use_gemma4_mtp=lambda: False
+    )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
@@ -283,18 +311,25 @@ def test_every_speculator_the_kernel_sweep_skips_is_refused(
     from vllm.utils.import_utils import resolve_obj_by_qualname
     from vllm.v1.worker.gpu.spec_decode import speculator_config
 
+    from spyre_inference.v1.spec_decode.config import EAGLE_METHODS
     from spyre_inference.v1.worker.spyre import kernels
 
     _set_runner(monkeypatch, "v2")
     skipped = []
     for method, qualname in speculator_config._CONFIG_BY_METHOD.items():
+        # EAGLE is admitted: its modules hold no Triton kernel, and SpyreEagleSpeculator
+        # launches only the target-dependent AR ones, which the sweep covers.
+        if method in EAGLE_METHODS:
+            continue
         target = resolve_obj_by_qualname(qualname).speculator_class
         module = (target or "").rpartition(".")[0].removeprefix("vllm.v1.worker.")
         if not kernels._REFUSED_SPECULATORS.match(module):
             continue
         skipped.append(method)
         vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
-            method=method, use_dflash=lambda method=method: method == "dflash"
+            method=method,
+            use_dflash=lambda method=method: method == "dflash",
+            use_gemma4_mtp=lambda: False,
         )
         with pytest.raises(ValueError, match="speculative decoding other than DFlash"):
             TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)

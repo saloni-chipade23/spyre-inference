@@ -237,9 +237,10 @@ def test_the_runner_replaces_upstreams_speculator(monkeypatch):
 
     monkeypatch.setattr(GPUModelRunner, "__init__", upstream_init)
     monkeypatch.setattr(model_runner, "validate_dflash_config", lambda config: None)
+    monkeypatch.setattr(model_runner, "validate_eagle3_config", lambda config: None)
     monkeypatch.setattr(
         model_runner,
-        "SpyreDFlashSpeculator",
+        "init_speculator",
         lambda config, device, spyre_device: ("spyre", device, spyre_device),
     )
     spyre = torch.device("meta")
@@ -252,5 +253,6 @@ def test_the_runner_builds_no_speculator_without_one(monkeypatch):
         GPUModelRunner, "__init__", lambda self, c, d: setattr(self, "speculator", None)
     )
     monkeypatch.setattr(model_runner, "validate_dflash_config", lambda config: None)
+    monkeypatch.setattr(model_runner, "validate_eagle3_config", lambda config: None)
     runner = model_runner.SpyreModelRunnerV2(SimpleNamespace(), torch.device("meta"))
     assert runner.speculator is None

@@ -1,4 +1,89 @@
-# XPress speculative decoding
+# Speculative decoding
+
+Spyre supports three speculative methods: Gemma-4 MTP and EAGLE-3, on the V2 runner,
+and XPress (over DFlash), on either runner. The platform rejects any other method at
+startup.
+
+## Gemma-4 MTP
+
+Gemma-4 MTP drafts with the model's assistant checkpoint. The assistant runs one
+token per draft step and its layers read the target's KV cache, so it needs no KV of
+its own. It needs the V2 runner (`SPYRE_MODEL_RUNNER=v2`); V1 rejects it at startup.
+
+```bash
+export SPYRE_MODEL_RUNNER=v2
+uv run --no-sync vllm serve google/gemma-4-26B-A4B-it -tp 4 --max-model-len 32768 \
+  --max-num-seqs 32 \
+  --limit-mm-per-prompt '{"image": 0, "video": 0, "audio": 0}' \
+  --speculative-config '{"method": "mtp", "model": "google/gemma-4-26B-A4B-it-assistant", "num_speculative_tokens": 4}'
+```
+
+The platform adapts the configuration for MTP:
+
+- The drafter runs in float16, like the target.
+- Async scheduling is disabled; speculative decoding runs synchronously.
+- A verify step packs `1 + num_speculative_tokens` rows per running sequence. The
+  default compile sizes and attention buckets gain those widths, so verification runs
+  on the batched decode kernel, one row per verify token. Warmup takes longer as a
+  result.
+
+The drafter loads on the host, moves to Spyre and compiles per block like the target.
+Each draft forward pads onto a compiled body bucket. Upstream's speculator does the
+draft bookkeeping on the host.
+
+## EAGLE-3
+
+EAGLE-3 drafts with a one-layer head that reads hidden states from three target
+layers. Unlike Gemma-4 MTP, the head has its own attention, so it keeps KV pages of its
+own beside the target's. It needs the V2 runner (`SPYRE_MODEL_RUNNER=v2`); V1 rejects
+it at startup. Support is experimental.
+
+```bash
+export SPYRE_MODEL_RUNNER=v2
+uv run --no-sync vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method": "eagle3", "model": "RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3", "num_speculative_tokens": 3}'
+```
+
+Supported configuration: an EAGLE-3 Llama head (`Eagle3LlamaForCausalLM` or
+`LlamaForCausalLMEagle3`, which a speculators-format Llama head resolves to) that reads
+the target's auxiliary hidden states, a text target, unquantized float16 draft
+weights, PP=1 and prefix caching disabled. Tensor parallelism is admitted
+(`--tensor-parallel-size 4`): the head's layers shard like the target's and compile
+per block with it, with `fc` replicated. Drafting may be greedy or
+probabilistic. EAGLE-1 heads (`method: "eagle"`) are not adapted; the runner rejects
+them before the model loads.
+
+Validated with Llama-3.1-8B-Instruct and `RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3`
+(`num_speculative_tokens=3`, float16, greedy) at TP=1 and TP=4 by
+`tests/e2e/test_eagle3_v2.py`. At TP=1 the output equals the target alone's for the test's
+prompts; at TP=4 it agrees with the target alone on a leading prefix, as float16
+reduction order differs across shards. The head's layers are not replicated across
+ranks, so each draft pass pays the head's collectives.
+
+The platform adapts the configuration as for Gemma-4 MTP: the drafter runs in float16,
+async scheduling is disabled, and the verify step's `1 + num_speculative_tokens` rows
+per sequence get their own compile sizes and attention buckets. Prefix caching
+defaults to off.
+
+Each step, the head first runs over the target's whole batch on the target's attention
+metadata. That pass writes the head's KV at every new target position and drafts the
+first token. Each further draft is a one-row-per-request pass that writes KV one
+position further on, so its slot mapping and attention metadata are rebuilt every
+step. Rejected and padded rows write only the reserved null page.
+
+The target's three auxiliary hidden states stay on Spyre, and the head fuses them
+there in one compiled graph. Most heads predict over a reduced vocabulary, with a `d2t`
+table mapping draft ids to target ids. Greedy drafting takes the argmax over the draft
+vocabulary and maps only the chosen ids. Probabilistic drafting builds the
+full-vocabulary logits its rejection sampler needs on the host, where Spyre's logits
+already are. The `d2t` table stays on the host.
+
+A head that ships its own embedding or output head keeps it, even when it matches the
+target's: upstream compares the two to share one copy, but the target's is already on
+Spyre in Spyre's layout. This costs device memory, about 1 GiB for a Llama-3 embedding.
+
+## XPress
 
 XPress runs a DFlash backbone once, refines a block of draft tokens, and lets
 the target model verify the proposals. The experimental Spyre integration loads
