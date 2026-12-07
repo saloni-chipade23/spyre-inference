@@ -64,7 +64,8 @@ def test_inferred_dflash_normalizes_before_vllm_cache_defaults(method, prefix_ca
         {"model": "draft"},
         {"model": "eagle-DFlash"},
         {"model": "EAGLE3-DFlash"},
-        {"model": "DFlash", "method": "eagle3"},
+        # An explicit eagle3 also keeps its spec; its prefix-cache default is
+        # test_eagle3_config.py's.
         {"model": "DFlash", "method": "draft_model"},
     ],
 )

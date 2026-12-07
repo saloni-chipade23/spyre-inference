@@ -16,6 +16,26 @@ import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
 
+# The methods SpyreEagleSpeculator serves. ``SpeculativeConfig.use_eagle()`` is wider: it
+# also covers mtp, dflash and dspark, which take other speculators here.
+EAGLE_METHODS = ("eagle", "eagle3")
+# EAGLE-3 heads with a Spyre adaptation (spyre_inference.models.eagle3).
+EAGLE3_DRAFT_ARCHITECTURES = frozenset({"Eagle3LlamaForCausalLM", "LlamaForCausalLMEagle3"})
+
+
+def uses_eagle(spec) -> bool:
+    """Whether ``spec`` drafts with an EAGLE head, through SpyreEagleSpeculator."""
+    return spec is not None and getattr(spec, "method", None) in EAGLE_METHODS
+
+
+def verifies_on_batched_decode(spec) -> bool:
+    """Whether the verify step runs on the batched decode kernel, one row per verify token.
+
+    True for the target-dependent autoregressive drafters, Gemma-4 MTP and EAGLE, whose
+    drafts are scored by a decode-shaped step of 1 + num_speculative_tokens rows.
+    """
+    return spec is not None and (spec.use_gemma4_mtp() or uses_eagle(spec))
+
 
 def normalize_speculative_config(engine_args) -> None:
     spec = engine_args.speculative_config
@@ -27,6 +47,12 @@ def normalize_speculative_config(engine_args) -> None:
         # Match vLLM's name-based detection before it applies cache defaults.
         if "dflash" in model and "eagle-" not in model and "eagle3" not in model:
             method = "dflash"
+    if method == "eagle3":
+        # The draft's KV for a cached prefix and upstream's trailing-block drop are not
+        # validated on Spyre yet; validate_eagle3_config refuses an explicit opt-in.
+        if engine_args.enable_prefix_caching is None:
+            engine_args.enable_prefix_caching = False
+        return
     if method != "dflash":
         return
     engine_args.speculative_config = spec | {"method": "dflash"}
@@ -140,3 +166,60 @@ def validate_dflash_config(config) -> None:
         "sample_from_anchor", False
     ):
         raise ValueError("Spyre XPress requires a fixed anchor in slot zero")
+
+
+def validate_eagle3_config(config) -> None:
+    """Refuse, before the model loads, an EAGLE config the Spyre V2 speculator cannot serve."""
+    spec = config.speculative_config
+    if not uses_eagle(spec):
+        return
+    if spec.method != "eagle3":
+        raise ValueError(
+            "Spyre supports EAGLE-3 heads (method='eagle3'); EAGLE-1 heads are not adapted"
+        )
+    architecture = spec.draft_model_config.architecture
+    if architecture not in EAGLE3_DRAFT_ARCHITECTURES:
+        raise ValueError(
+            f"Unsupported Spyre EAGLE-3 draft architecture: {architecture}. "
+            f"Supported architectures: {', '.join(sorted(EAGLE3_DRAFT_ARCHITECTURES))}"
+        )
+    eagle_config = getattr(spec.draft_model_config.hf_config, "eagle_config", None) or {}
+    if not eagle_config.get("use_aux_hidden_state", True):
+        raise ValueError(
+            "Spyre EAGLE-3 requires a head that reads the target's auxiliary hidden states"
+        )
+    if config.model_config.is_multimodal_model:
+        raise ValueError("Spyre EAGLE-3 supports text targets")
+    if config.model_config.dtype != torch.float16 or spec.draft_model_config.dtype != torch.float16:
+        raise ValueError("Spyre EAGLE-3 currently requires float16 serving weights")
+    if (
+        spec.draft_model_config.quantization is not None
+        or spec.draft_lm_head_quantization is not None
+    ):
+        raise ValueError("Spyre EAGLE-3 currently requires unquantized draft weights")
+    parallel = config.parallel_config
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("Spyre EAGLE-3 currently requires PP=1")
+    # Any TP size is admitted. The head's layers shard like the target's and compile per
+    # block with it, so their collectives run inside the compiled graph; its fc is
+    # replicated, and the draft logits gather through SpyreLogitsProcessor as the target's.
+    if config.cache_config.enable_prefix_caching:
+        raise ValueError(
+            "Disable prefix caching for Spyre EAGLE-3: the draft KV of a cached prefix is "
+            "not validated on Spyre yet"
+        )
+    if spec.draft_sample_method not in ("greedy", "probabilistic"):
+        raise ValueError(
+            "Spyre EAGLE-3 supports draft_sample_method 'greedy' or 'probabilistic', "
+            f"not {spec.draft_sample_method!r}"
+        )
+    if spec.use_local_argmax_reduction:
+        raise ValueError(
+            "Spyre EAGLE-3 maps the draft argmax through d2t on the host; "
+            "use_local_argmax_reduction only reduces TP traffic, which SpyreLogitsProcessor "
+            "already gathers on the host"
+        )
+    if spec.enable_adaptive_verification:
+        raise ValueError("Spyre EAGLE-3 does not support adaptive verification")
+    if spec.parallel_drafting:
+        raise ValueError("Spyre EAGLE-3 does not support parallel drafting")
