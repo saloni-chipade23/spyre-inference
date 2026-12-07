@@ -525,6 +525,7 @@ class TorchSpyrePlatform(CpuPlatform):
                     "Capping max_num_batched_tokens to %d ",
                     max_capture_size,
                 )
+                cls._warn_if_verify_starves_prefill(vllm_config, max_capture_size)
 
         # In check_and_update_config we assert the dtype is one Spyre supports.
         # Set here so no usage (test fixtures included) has to pass a dtype. Unconditional: it
@@ -550,6 +551,42 @@ class TorchSpyrePlatform(CpuPlatform):
             cls._maybe_pad_intermediate_size(vllm_config)
             if _spyre_loader_supported(vllm_config):
                 load_config.load_format = "spyre"
+
+    @classmethod
+    def _warn_if_verify_starves_prefill(cls, vllm_config: VllmConfig, budget: int) -> None:
+        """Warn when a verify step leaves too little token budget for prefill.
+
+        A verify step asks the scheduler for 1 + num_speculative_tokens tokens per running
+        sequence, out of the same max_num_batched_tokens that prefill chunks draw on. When
+        the budget is small the scheduler admits fewer sequences than max_num_seqs, and
+        time to first token collapses while nothing in the logs points at the cause.
+        Measured on Llama-3.1-8B at 8k with a budget of 128: EAGLE-3 reached 6 of 8
+        concurrent requests against the target's 8, and mean TTFT went from 8.4 s to 38.5 s.
+        """
+        from spyre_inference.v1.spec_decode.config import verifies_on_batched_decode
+
+        spec = vllm_config.speculative_config
+        if spec is None or not verifies_on_batched_decode(spec):
+            return
+        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        verify_tokens = max_num_seqs * (1 + spec.num_speculative_tokens)
+        headroom = cls._DEFAULT_PREFILL_BUCKET // 2
+        if budget >= verify_tokens + headroom:
+            return
+        logger.warning(
+            "max_num_batched_tokens=%d leaves %d tokens for prefill once %d running "
+            "sequences each claim %d verify tokens. The scheduler will admit fewer than "
+            "max_num_seqs=%d sequences and time to first token will suffer. Raise "
+            "max_num_batched_tokens to at least %d, or lower num_speculative_tokens "
+            "(currently %d) or max_num_seqs.",
+            budget,
+            max(0, budget - verify_tokens),
+            max_num_seqs,
+            1 + spec.num_speculative_tokens,
+            max_num_seqs,
+            verify_tokens + headroom,
+            spec.num_speculative_tokens,
+        )
 
     @classmethod
     def _apply_pooling_shape_defaults(cls, vllm_config: VllmConfig) -> None:
