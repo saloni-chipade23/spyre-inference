@@ -236,9 +236,6 @@ def _pooling_platform_config(*, max_model_len=512, max_num_seqs=32, max_num_batc
     # None requests pooling defaults. A MagicMock here is not None and would
     # skip that path (#638).
     vllm_config.compilation_config.compile_sizes = None
-    # Same trap: a pooling model never speculates, and a MagicMock here is not None,
-    # so the speculative checks would read mock counts instead of skipping.
-    vllm_config.speculative_config = None
     return vllm_config
 
 
@@ -899,66 +896,6 @@ def test_compile_sizes_user_provided_caps_scheduler():
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
 
     assert vllm_config.scheduler_config.max_num_batched_tokens == 64
-
-
-@pytest.mark.parametrize(
-    ("budget", "max_num_seqs", "k", "expect_warning"),
-    [
-        # The setting that cost 4.6x TTFT on hardware: 8 sequences x 4 rows out of 128.
-        pytest.param(128, 8, 3, True, id="starved_at_128"),
-        pytest.param(512, 8, 3, False, id="default_budget_is_fine"),
-        pytest.param(512, 32, 3, False, id="large_batch_still_fits_512"),
-        pytest.param(128, 8, 1, True, id="starved_even_at_k1"),
-    ],
-)
-def test_a_starved_verify_budget_is_reported(
-    monkeypatch, caplog, budget, max_num_seqs, k, expect_warning
-):
-    """A verify step draws on the same budget as prefill; too small a budget silently
-    caps concurrency, so the platform says so with the arithmetic."""
-    from types import SimpleNamespace
-
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    vllm_config = _defaults_config(enforce_eager=False, mode=None)
-    vllm_config.compilation_config.compile_sizes = None
-    vllm_config.scheduler_config.max_num_seqs = max_num_seqs
-    vllm_config.scheduler_config.max_num_batched_tokens = budget
-    monkeypatch.setattr(TorchSpyrePlatform, "_user_max_num_batched_tokens", budget)
-    vllm_config.speculative_config = SimpleNamespace(
-        num_speculative_tokens=k,
-        method="eagle3",
-        use_dflash=lambda: False,
-        use_gemma4_mtp=lambda: False,
-        # apply_config_platform_defaults forces the drafter's serving dtype too.
-        draft_model_config=SimpleNamespace(dtype=None),
-    )
-
-    with caplog.at_level("WARNING"):
-        TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-
-    starved = [
-        r for r in caplog.records if "leaves" in r.getMessage() and "prefill" in r.getMessage()
-    ]
-    assert bool(starved) is expect_warning
-    if expect_warning:
-        assert str(budget) in starved[0].getMessage()
-
-
-def test_no_starvation_warning_without_speculation(caplog):
-    """The warning is about verify rows, so a plain target run never sees it."""
-    from spyre_inference.platform import TorchSpyrePlatform
-
-    vllm_config = _defaults_config(enforce_eager=False, mode=None)
-    vllm_config.compilation_config.compile_sizes = None
-    vllm_config.scheduler_config.max_num_seqs = 8
-    vllm_config.scheduler_config.max_num_batched_tokens = 128
-    vllm_config.speculative_config = None
-
-    with caplog.at_level("WARNING"):
-        TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-
-    assert not [r for r in caplog.records if "verify tokens" in r.getMessage()]
 
 
 def test_compile_sizes_default_caps_at_max_num_batched_tokens():

@@ -257,50 +257,14 @@ class TestVariants:
 
     @pytest.mark.parametrize(
         ("num_speculative_tokens", "expected"),
-        [
-            (3, [1, 2, 4, 8, 12, 16, 20, 24, 28, 32]),
-            (4, [1, 2, 4, 5, 8, 10, 15, 20, 25, 30, 35, 40]),
-        ],
+        [(3, [1, 2, 4, 8, 16, 32]), (4, [1, 2, 4, 5, 8, 10, 20, 40])],
     )
     def test_num_seqs_buckets_cover_verify_rows(self, num_speculative_tokens, expected):
-        """A verify sequence is k + 1 batched-decode rows; every batch size up to
-        _DENSE_VERIFY_SEQS has its own bucket so the step does not pay for padding."""
+        """A verify sequence is k + 1 batched-decode rows; an all-verify step has a bucket."""
         b = SpyreAttnBucketer(
             make_config(max_num_seqs=8, num_speculative_tokens=num_speculative_tokens)
         )
         assert b.num_seqs_buckets == expected
-
-    @pytest.mark.parametrize(
-        ("max_num_seqs", "num_speculative_tokens", "rows"),
-        [
-            # 5 sequences at k=3 are 20 rows: its own bucket, not the 32-row one.
-            (32, 3, 20),
-            (8, 3, 12),
-            (8, 3, 28),
-            (8, 2, 15),
-        ],
-    )
-    def test_verify_rows_of_small_batches_do_not_pad_up(
-        self, max_num_seqs, num_speculative_tokens, rows
-    ):
-        """A verify step pays for the bucket it lands on, so the batch sizes where
-        speculation pays get exact buckets instead of the power-of-two ladder."""
-        b = SpyreAttnBucketer(
-            make_config(
-                max_num_seqs=max_num_seqs, num_speculative_tokens=num_speculative_tokens
-            )
-        )
-        assert b.find_sequence_bucket(rows) == rows
-
-    def test_dense_verify_buckets_stay_bounded(self):
-        """Dense everywhere would multiply warmup; only the small batches get filled in."""
-        sparse = SpyreAttnBucketer(make_config(max_num_seqs=32)).num_seqs_buckets
-        dense = SpyreAttnBucketer(
-            make_config(max_num_seqs=32, num_speculative_tokens=3)
-        ).num_seqs_buckets
-        assert len(dense) - len(sparse) <= 8
-        assert dense[-1] == 32 * 4
-        assert set(sparse) <= set(dense)
 
     @pytest.mark.parametrize("max_num_seqs", [1, 2, 3])
     def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs, monkeypatch):

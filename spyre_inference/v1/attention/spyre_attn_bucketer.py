@@ -55,7 +55,7 @@ Vocabulary:
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple, TypedDict
 
@@ -392,27 +392,6 @@ def speculative_verify_len(vllm_config: VllmConfig) -> int:
     return 1 + spec.num_speculative_tokens
 
 
-# Request counts whose verify step gets its own bucket rather than padding up to the
-# next power of two. Speculation's benefit shrinks as the batch grows (a cycle costs
-# more while still yielding ~1 + accepted tokens), so the dense range covers the batch
-# sizes where it pays, and larger batches keep the sparse ladder to bound warmup.
-_DENSE_VERIFY_SEQS = 8
-
-
-def _verify_rows(decode_rows: Sequence[int], max_num_seqs: int, verify_len: int) -> set[int]:
-    """Batched-decode row counts an all-verify step can ask for.
-
-    Without a bucket of its own a step pads up to the next one and pays for the padding:
-    five sequences at k=3 are 20 rows, which on the bare power-of-two ladder runs the
-    32-row kernel. Measured on Llama-3.1-8B at 32k, that padding cost 36% more than the
-    16-row step next to it, while the unpadded 12- and 16-row steps cost the same.
-    """
-    if verify_len <= 1:
-        return {n * verify_len for n in decode_rows}
-    dense = range(1, min(max_num_seqs, _DENSE_VERIFY_SEQS) + 1)
-    return {n * verify_len for n in (*decode_rows, *dense)}
-
-
 class SpyreAttnBucketer:
     """Enumerates the attention variants to record, and rounds lengths onto them.
 
@@ -463,7 +442,7 @@ class SpyreAttnBucketer:
             envs.SPYRE_ATTN_NUM_SEQS_BUCKETS,
             max_num_seqs * verify_len,
             "SPYRE_ATTN_NUM_SEQS_BUCKETS",
-            lambda: sorted({*decode_rows, *_verify_rows(decode_rows, max_num_seqs, verify_len)}),
+            lambda: sorted({*decode_rows, *(n * verify_len for n in decode_rows)}),
         )
 
         # Default: [1] (the decode-only batch, exempt from query padding by
