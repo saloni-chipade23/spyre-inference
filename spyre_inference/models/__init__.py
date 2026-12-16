@@ -43,6 +43,9 @@ _ADAPTED_ARCHS: dict[str, str] = {
     "DFlashDraftModel": "spyre_inference.models.qwen3_dflash:SpyreDFlashQwen3ForCausalLM",
     "Qwen3XPressModel": "spyre_inference.models.qwen3_dflash:SpyreQwen3XPressForCausalLM",
     "DFlashQwen3XPressModel": "spyre_inference.models.qwen3_dflash:SpyreQwen3XPressForCausalLM",
+    # EAGLE-3 Llama heads; a speculators-format Llama head resolves to the first.
+    "Eagle3LlamaForCausalLM": "spyre_inference.models.eagle3:SpyreEagle3LlamaForCausalLM",
+    "LlamaForCausalLMEagle3": "spyre_inference.models.eagle3:SpyreEagle3LlamaForCausalLM",
     "CLIPModel": "spyre_inference.models.clip:SpyreCLIPEmbeddingModel",
     # Vision tower only: upstream builds its language model through the registry, as
     # Gemma4ForCausalLM below.
