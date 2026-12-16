@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
+from spyre_inference import envs
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -47,12 +48,16 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
 )
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
+from spyre_inference.v1.worker.spyre.spec_decode import (
+    SpyreDFlashSpeculator,
+    SpyreEagleSpeculator,
+)
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
@@ -226,6 +231,38 @@ def _record_vision_graphs(runner: "SpyreModelRunnerV2", sizes: list[int]) -> Non
         )
 
 
+def _arm_draft_device_greedy(runner: "SpyreModelRunnerV2") -> None:
+    """Arm EAGLE-3's device argmax only if it matches the host argmax at every width.
+
+    Each draft row width compiles its own head graph, so each is checked. A single
+    mismatch, or a torch-spyre without the device argmax (#5901) or the index copy
+    (#6848), leaves the speculator on the host path.
+    """
+    spec = runner.speculator
+    if not isinstance(spec, SpyreEagleSpeculator) or not envs.SPYRE_DRAFT_DEVICE_GREEDY:
+        return
+    # Probabilistic drafting needs the full-vocabulary logits for its rejection sampler.
+    if getattr(spec, "draft_logits", None) is not None:
+        return
+    model = spec.model
+    widths = sorted(getattr(model, "_logits_row_buckets", []) or [])
+    if not widths:
+        return
+    hidden = getattr(getattr(model, "config", None), "hidden_size", None)
+    if hidden is None:
+        return
+    # Shape only: warm_and_check randomises the rows itself, because equal rows would
+    # share one argmax and a mixed-up or dropped row could not show.
+    for rows in widths:
+        probe = torch.zeros(rows, hidden, dtype=torch.float32)
+        if not device_greedy.warm_and_check(
+            lambda h: model.compute_logits(h, draft_vocab=True), probe
+        ):
+            return
+    spec.draft_device_greedy_ready = True
+    logger.info("EAGLE-3 draft device greedy armed: argmax on the card at row widths %s.", widths)
+
+
 def _record_attention(runner: "SpyreModelRunnerV2") -> None:
     if runner.compilation_config.mode is CompilationMode.NONE:
         logger.info("Attention graph recording disabled (CompilationMode.NONE)")
@@ -239,8 +276,10 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
             if isinstance(builder, SpyreAttentionMetadataBuilder):
                 builders.update(dict.fromkeys(group.layer_names, builder))
     causal_by_layer = dict.fromkeys(builders, True)
-    if runner.speculator is not None:
-        draft = runner.speculator.model
+    draft = getattr(runner.speculator, "model", None)
+    # DFlash and EAGLE drafters name their own KV layers (EAGLE's are all causal); Gemma-4
+    # MTP's has none of its own: its layers read the target's, causal.
+    if hasattr(draft, "get_draft_kv_cache_layer_names"):
         causal_by_layer.update(
             zip(draft.get_draft_kv_cache_layer_names(), draft.get_draft_attn_causal(), strict=True)
         )
@@ -307,6 +346,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
                 widest = sample_hidden_states
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
+        _arm_draft_device_greedy(runner)
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
             _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})
